@@ -4,6 +4,7 @@
 // every frame: the player is caught the first time the app asks it, and its position runs on by itself.
 // With a source of the mod's on, the color-lyrics body is Shared/LyricsSources' to answer and it
 // hands the lines over.
+#import <os/lock.h>
 #import "Core/SGCore.h"
 #import "Lyrics.h"
 #import "Shared/LocalFiles/LocalFiles.h"
@@ -53,7 +54,13 @@ static NSString *trackInURL(NSURL *url) {
     return track.length ? track : nil;
 }
 
-static void rememberHeaders(NSURLSession *session, NSURLRequest *request) {
+// Read once per task: they are the session's and the request's, and the request no longer changes once its data
+// comes in, while each chunk of it came through here.
+static char kHeadersReadKey;
+static void rememberHeaders(NSURLSession *session, NSURLSessionTask *task) {
+    if (objc_getAssociatedObject(task, &kHeadersReadKey)) return;
+    objc_setAssociatedObject(task, &kHeadersReadKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSURLRequest *request = task.currentRequest;
     if (![request.URL.host containsString:@"spclient"]) return;
     NSMutableDictionary<NSString *, NSString *> *all = [NSMutableDictionary dictionary];
     [session.configuration.HTTPAdditionalHeaders enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
@@ -148,7 +155,7 @@ void SGKaraokeKeepLines(NSString *track, NSArray<SGKaraokeLine *> *lines) {
 }
 
 static void received(NSURLSession *session, NSURLSessionTask *task, NSData *data) {
-    rememberHeaders(session, task.currentRequest);
+    rememberHeaders(session, task);
     if (sg_ownSources || !trackInURL(task.currentRequest.URL)) return;
     NSMutableData *body = objc_getAssociatedObject(task, &kBodyKey);
     if (!body) objc_setAssociatedObject(task, &kBodyKey, (body = [NSMutableData data]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -408,11 +415,61 @@ NSInteger SGKaraokePositionMs(void) {
     return (NSInteger)((state.isPaused ? state.positionAsOfTimestamp : state.position) * 1000);
 }
 
+// One song's offset is kept for the track playing, so the page's per-frame read is a string compare, not a
+// defaults read. It is refreshed when the track changes and set by SGLyricsSetTrackOffsetMs before its write, since
+// observers of the defaults compare SGKaraokeDelayMs() as the write posts.
+static const NSUInteger kOffsetTracks = 300;
+static os_unfair_lock sg_offsetLock = OS_UNFAIR_LOCK_INIT;
+static NSString *sg_offsetTrack;
+static NSInteger sg_offsetMs;
+
+static NSInteger storedOffset(NSString *trackID) {
+    return [[NSUserDefaults.standardUserDefaults dictionaryForKey:SGKeyLyricsTrackOffsets][trackID] integerValue];
+}
+
+NSInteger SGLyricsTrackOffsetMs(NSString *trackID) {
+    if (!trackID) return 0;
+    os_unfair_lock_lock(&sg_offsetLock);
+    if (![trackID isEqualToString:sg_offsetTrack]) {
+        sg_offsetTrack = trackID;
+        sg_offsetMs = storedOffset(trackID);
+    }
+    NSInteger ms = sg_offsetMs;
+    os_unfair_lock_unlock(&sg_offsetLock);
+    return ms;
+}
+
+void SGLyricsSetTrackOffsetMs(NSString *trackID, NSInteger ms) {
+    ms = MAX(-SGLyricsTrackOffsetLimitMs, MIN(SGLyricsTrackOffsetLimitMs, ms));
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *offsets = [[defaults dictionaryForKey:SGKeyLyricsTrackOffsets] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableArray *order = [[defaults arrayForKey:SGKeyLyricsTrackOffsetOrder] mutableCopy] ?: [NSMutableArray array];
+    [order removeObject:trackID];
+    if (ms) {
+        offsets[trackID] = @(ms);
+        [order addObject:trackID];
+        while (order.count > kOffsetTracks) {
+            [offsets removeObjectForKey:order.firstObject];
+            [order removeObjectAtIndex:0];
+        }
+    } else {
+        [offsets removeObjectForKey:trackID];
+    }
+    [defaults setObject:order forKey:SGKeyLyricsTrackOffsetOrder];
+    os_unfair_lock_lock(&sg_offsetLock);
+    sg_offsetTrack = trackID;
+    sg_offsetMs = ms;
+    os_unfair_lock_unlock(&sg_offsetLock);
+    [defaults setObject:offsets forKey:SGKeyLyricsTrackOffsets];
+}
+
 NSInteger SGKaraokeDelayMs(void) {
-    return SGInt(SGKeyLyricsDelay, 0);
+    return SGInt(SGKeyLyricsDelay, 0) + SGLyricsTrackOffsetMs(SGKaraokePlayingTrack());
 }
 
 void SGKaraokeSeek(NSInteger ms) {
+    // A song's own offset can be negative, and a first line's start plus it below 0.
+    ms = MAX(0, ms);
     id player = sg_player;
     if (![player respondsToSelector:@selector(seekTo:)]) {
         SGLog(@"seek: to %ld ms, but no player to seek", (long)ms);
@@ -556,14 +613,14 @@ static SGKaraokeTrackWatcher *sg_trackWatcher;
 %group SGSpclientHeadersOnly
 %hook SPTDataLoaderService
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
-    rememberHeaders(session, task.currentRequest);
+    rememberHeaders(session, task);
     %orig;
 }
 %end
 
 %hook _TtC26Connectivity_HttpClientKit20HttpClientURLSession
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
-    rememberHeaders(session, task.currentRequest);
+    rememberHeaders(session, task);
     %orig;
 }
 %end
